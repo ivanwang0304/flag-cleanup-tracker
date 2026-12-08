@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open flag cleanup PRs</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 2rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #8884; padding: .35rem .5rem; text-align: left; vertical-align: top; }
+    th { background: #8882; position: sticky; top: 0; }
+    tr:hover td { background: #8881; }
+    .muted { opacity: .7; }
+    .error { color: #d33; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Open flag cleanup PRs</h1>
+  <form id="login" hidden>
+    <p>Paste a GitHub token: a classic PAT with <code>repo</code> and <code>read:org</code> scopes, SSO-authorized for the Roblox org.
+      It is stored only in this browser's <code>localStorage</code>.</p>
+    <input id="token" type="password" size="50" placeholder="ghp_…" required> <button>Save</button>
+  </form>
+  <p id="status" class="muted"></p>
+  <p id="teams-error" class="error" hidden></p>
+  <div id="dashboard" hidden>
+    <p><button id="refresh">Refresh</button> <button id="logout">Forget token</button></p>
+    <table>
+      <thead><tr><th>Flag</th><th>PR</th><th>State</th><th>Required team reviews</th><th>Reviews</th><th>Commits</th><th>Last updated (PT)</th><th>CI status</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <script type="module">
+    import { loadDashboard } from "./tracker.mjs";
+
+    const $ = (sel) => document.querySelector(sel);
+    const TOKEN_KEY = "flag-cleanup-tracker:token";
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const MARK = { true: "✅ ", false: "⏳ ", null: "" };
+    const time = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles", dateStyle: "short", timeStyle: "short" });
+
+    const gql = async (query, variables) => {
+      const res = await fetch("https://api.github.com/graphql", {
+        method: "POST",
+        headers: { Authorization: `bearer ${localStorage.getItem(TOKEN_KEY)}` },
+        body: JSON.stringify({ query, variables }),
+      });
+      if (res.status === 401) throw Object.assign(new Error("Token rejected (401)."), { unauthorized: true });
+      const body = await res.json();
+      if (body.errors?.length) throw new Error(body.errors.map((e) => e.message).join("; "));
+      return body.data;
+    };
+
+    const row = (r) => `<tr>
+      <td>${r.flags.map((f) => `<code>${esc(f)}</code>`).join("<br>")}</td>
+      <td><a href="${esc(r.url)}" target="_blank">#${r.number}</a></td>
+      <td>${esc(r.state)}</td>
+      <td>${r.owners.map((o) => esc(MARK[o.approved] + o.owner)).join("<br>") || "none (unowned files)"}</td>
+      <td>${[...r.approvers.map((a) => `✅ ${esc(a)}`), ...r.changesRequested.map((a) => `❌ ${esc(a)}`)].join("<br>")}</td>
+      <td>${r.commits}</td>
+      <td>${time.format(r.updatedAt)}</td>
+      <td>${esc(r.ci)}</td>
+    </tr>`;
+
+    const render = async () => {
+      const hasToken = !!localStorage.getItem(TOKEN_KEY);
+      $("#login").hidden = hasToken;
+      $("#dashboard").hidden = !hasToken;
+      if (!hasToken) return;
+      $("#status").textContent = "Loading…";
+      try {
+        const { rows, teamsError } = await loadDashboard(gql);
+        $("tbody").innerHTML = rows.map(row).join("");
+        $("#teams-error").hidden = !teamsError;
+        $("#teams-error").textContent = `Team approvals unavailable (token needs read:org): ${teamsError}`;
+        $("#status").textContent = `${rows.length} PRs, fetched ${time.format(new Date())} PT. Required reviews come from CODEOWNERS on master; ✅ = a team member approved.`;
+      } catch (e) {
+        if (e.unauthorized) {
+          localStorage.removeItem(TOKEN_KEY);
+          $("#login").hidden = false;
+          $("#dashboard").hidden = true;
+        }
+        $("#status").textContent = `Failed to load: ${e.message}`;
+      }
+    };
+
+    $("#login").addEventListener("submit", (e) => {
+      e.preventDefault();
+      localStorage.setItem(TOKEN_KEY, $("#token").value.trim());
+      render();
+    });
+    $("#refresh").addEventListener("click", render);
+    $("#logout").addEventListener("click", () => (localStorage.removeItem(TOKEN_KEY), render()));
+    render();
+  </script>
+</body>
+</html>
