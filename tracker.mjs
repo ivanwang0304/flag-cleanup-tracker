@@ -4,6 +4,8 @@ export const CONFIG = {
   codeownersRef: "master:CODEOWNERS",
   search: "is:pr is:open Flag Cleanup in:title assignee:@me",
   ignoredOwners: ["@RobloxBuilderAI"],
+  // GitHub computes mergeability lazily and resets it whenever master moves; the first query kicks off the computation.
+  mergeableRetryDelays: [1000, 2000, 3000, 5000],
 };
 
 const FAIL = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
@@ -25,6 +27,7 @@ const PRS_QUERY = `query($q: String!, $owner: String!, $repo: String!, $codeowne
 }`;
 const FILES_QUERY = `query($id: ID!, $after: String) { node(id: $id) { ... on PullRequest {
   files(first: 100, after: $after) { ${PAGE} nodes { path } } } } }`;
+const MERGEABLE_QUERY = `query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id mergeable } } }`;
 const MEMBERS_QUERY = `query($owner: String!, $slug: String!, $after: String) { organization(login: $owner) {
   team(slug: $slug) { members(first: 100, after: $after) { ${PAGE} nodes { login } } } } }`;
 
@@ -82,20 +85,30 @@ const collect = async (first, nextPage) => {
   return nodes;
 };
 
+const settleMergeable = async (gql, prs, delays) => {
+  for (const ms of delays) {
+    const unknown = prs.filter((pr) => pr.mergeable === "UNKNOWN");
+    if (!unknown.length) return;
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    const { nodes } = await gql(MERGEABLE_QUERY, { ids: unknown.map((pr) => pr.id) });
+    nodes.forEach((node, i) => (unknown[i].mergeable = node.mergeable));
+  }
+};
+
 const STATE = { APPROVED: "✅ Approved", CHANGES_REQUESTED: "❌ Changes requested" };
 
 export const loadDashboard = async (gql, config = CONFIG) => {
   const { owner, repo } = config;
   const data = await gql(PRS_QUERY, { q: `repo:${owner}/${repo} ${config.search}`, owner, repo, codeowners: config.codeownersRef });
   const ownersOf = codeownersMatcher(data.repository.object.text);
+  const pullRequests = data.search.nodes.filter((pr) => pr.number);
+  const mergeableSettled = settleMergeable(gql, pullRequests, config.mergeableRetryDelays).catch(() => {}); // unresolved stays ❔
   const prs = await Promise.all(
-    data.search.nodes
-      .filter((pr) => pr.number)
-      .map(async (pr) => {
-        const files = await collect(pr.files, (after) => gql(FILES_QUERY, { id: pr.id, after }).then((d) => d.node.files));
-        const ownerSet = new Set(files.flatMap((f) => ownersOf(f.path)).filter((o) => !config.ignoredOwners.includes(o)));
-        return { pr, owners: [...ownerSet] };
-      }),
+    pullRequests.map(async (pr) => {
+      const files = await collect(pr.files, (after) => gql(FILES_QUERY, { id: pr.id, after }).then((d) => d.node.files));
+      const ownerSet = new Set(files.flatMap((f) => ownersOf(f.path)).filter((o) => !config.ignoredOwners.includes(o)));
+      return { pr, owners: [...ownerSet] };
+    }),
   );
 
   const teamPrefix = `@${owner}/`;
@@ -109,6 +122,7 @@ export const loadDashboard = async (gql, config = CONFIG) => {
   );
   const members = new Map(slugs.map((o, i) => [o, settled[i].status === "fulfilled" ? new Set(settled[i].value.map((m) => m.login)) : null]));
   const teamsError = settled.find((s) => s.status === "rejected")?.reason.message ?? null;
+  await mergeableSettled;
 
   const rows = prs.map(({ pr, owners }) => {
     const approvers = pr.latestOpinionatedReviews.nodes.filter((r) => r.state === "APPROVED" && r.author).map((r) => r.author.login);

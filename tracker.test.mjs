@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codeownersMatcher, flagNames, ciStatus, loadDashboard, timeAgo } from "./tracker.mjs";
+import { CONFIG, codeownersMatcher, flagNames, ciStatus, loadDashboard, timeAgo } from "./tracker.mjs";
 
 const CODEOWNERS = `
 # comment line
@@ -54,25 +54,27 @@ test("ciStatus: warns when the main CI run has not reported", () => {
 });
 
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
-const pr = (number, { files, reviews = [], draft = false, decision = null, title = `[AUTO-GENERATED] Flag Cleanup F${number} #flag-removal` }) => ({
+const pr = (number, { files, reviews = [], draft = false, decision = null, mergeable = "MERGEABLE", title = `[AUTO-GENERATED] Flag Cleanup F${number} #flag-removal` }) => ({
   id: `PR_${number}`, number, title, url: `https://github.com/Roblox/lua-apps/pull/${number}`,
-  isDraft: draft, updatedAt: "2026-12-08T19:00:00Z", mergeable: "MERGEABLE", reviewDecision: decision,
+  isDraft: draft, updatedAt: "2026-12-08T19:00:00Z", mergeable, reviewDecision: decision,
   commits: { totalCount: 2, nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [run("finish", "SUCCESS")] } } } }] },
   files, latestOpinionatedReviews: { nodes: reviews.map(([login, state]) => ({ state, author: { login } })) },
 });
 
-function fakeGql({ teamsFail = false } = {}) {
+function fakeGql({ teamsFail = false, mergeable = ["MERGEABLE"] } = {}) {
+  const merge = [...mergeable];
   const calls = [];
   const gql = async (query, vars) => {
     calls.push({ query, vars });
     if (query.includes("search(")) return {
       repository: { object: { text: CODEOWNERS } },
       search: { nodes: [
-        pr(2, { files: page([{ path: "modules/app/special.lua" }]), reviews: [["alice", "APPROVED"], ["solo-user", "APPROVED"], ["carol", "CHANGES_REQUESTED"]], decision: "APPROVED" }),
+        pr(2, { files: page([{ path: "modules/app/special.lua" }]), reviews: [["alice", "APPROVED"], ["solo-user", "APPROVED"], ["carol", "CHANGES_REQUESTED"]], decision: "APPROVED", mergeable: merge.shift() }),
         pr(1, { files: page([{ path: "modules/app/a.lua" }], "cursor1"), draft: true }),
         {},
       ] },
     };
+    if (query.includes("nodes(ids:")) return { nodes: vars.ids.map((id) => ({ id, mergeable: merge.shift() ?? "UNKNOWN" })) };
     if (query.includes("files(")) return { node: { files: page([{ path: "docs/x.md" }]) } };
     if (teamsFail) throw new Error("Resource not accessible by integration");
     const slug = vars.slug;
@@ -110,4 +112,27 @@ test("timeAgo: uses the largest whole unit among days, hours, and minutes", () =
   assert.equal(ago(23 * 3600e3 + 59 * 60e3), "23 hours ago");
   assert.equal(ago(59 * 60e3 + 59e3), "59 minutes ago");
   assert.equal(ago(30e3), "0 minutes ago");
+});
+
+const NO_WAIT = { ...CONFIG, mergeableRetryDelays: [0, 0, 0] };
+const mergeChecks = (calls) => calls.filter((c) => c.query.includes("nodes(ids:")).map((c) => c.vars.ids);
+
+test("loadDashboard: re-checks only PRs whose merge state GitHub has not computed yet", async () => {
+  const { gql, calls } = fakeGql({ mergeable: ["UNKNOWN", "UNKNOWN", "CONFLICTING"] });
+  const { rows } = await loadDashboard(gql, NO_WAIT);
+  assert.deepEqual(mergeChecks(calls), [["PR_2"], ["PR_2"]]);
+  assert.equal(rows[1].ci, "✅ passing; ⚠️ merge conflict");
+});
+
+test("loadDashboard: gives up after the configured retries and reports the merge state as unchecked", async () => {
+  const { gql, calls } = fakeGql({ mergeable: ["UNKNOWN"] });
+  const { rows } = await loadDashboard(gql, NO_WAIT);
+  assert.equal(mergeChecks(calls).length, 3);
+  assert.equal(rows[1].ci, "✅ passing; ❔ merge conflicts not checked yet");
+});
+
+test("loadDashboard: skips re-checking when every merge state is known", async () => {
+  const { gql, calls } = fakeGql();
+  await loadDashboard(gql, NO_WAIT);
+  assert.deepEqual(mergeChecks(calls), []);
 });
