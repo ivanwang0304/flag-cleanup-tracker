@@ -9,6 +9,9 @@ export const CONFIG = {
 const FAIL = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
 const GLOB = { "**/": "(?:.*/)?", "/**": "/.*", "**": ".*", "*": "[^/]*", "?": "[^/]" };
 const PAGE = "pageInfo { hasNextPage endCursor }";
+const MERGE = { CONFLICTING: "⚠️ merge conflict", UNKNOWN: "❔ merge conflicts not checked yet" };
+const UNITS = [["day", 86400e3], ["hour", 3600e3], ["minute", 60e3]];
+const relative = new Intl.RelativeTimeFormat("en", { numeric: "always" });
 
 const PRS_QUERY = `query($q: String!, $owner: String!, $repo: String!, $codeowners: String!) {
   repository(owner: $owner, name: $repo) { object(expression: $codeowners) { ... on Blob { text } } }
@@ -60,7 +63,13 @@ export const ciStatus = (checks, mergeable) => {
     pending && `⏳ ${pending} pending`,
     !names.some((n) => n.startsWith("ci /") || n === "finish") && "⏳ main CI run not reported yet",
   ].filter(Boolean);
-  return [...(parts.length ? parts : ["✅ passing"]), ...(mergeable === "CONFLICTING" ? ["⚠️ merge conflict"] : [])].join("; ");
+  return [...(parts.length ? parts : ["✅ passing"]), MERGE[mergeable]].filter(Boolean).join("; ");
+};
+
+export const timeAgo = (date, now = new Date()) => {
+  const ms = Math.max(0, now - date);
+  const [unit, size] = UNITS.find(([, size]) => ms >= size) ?? UNITS.at(-1);
+  return relative.format(-Math.floor(ms / size), unit);
 };
 
 const collect = async (first, nextPage) => {
@@ -102,8 +111,7 @@ export const loadDashboard = async (gql, config = CONFIG) => {
   const teamsError = settled.find((s) => s.status === "rejected")?.reason.message ?? null;
 
   const rows = prs.map(({ pr, owners }) => {
-    const reviewers = (state) => pr.latestOpinionatedReviews.nodes.filter((r) => r.state === state && r.author).map((r) => r.author.login);
-    const approvers = reviewers("APPROVED");
+    const approvers = pr.latestOpinionatedReviews.nodes.filter((r) => r.state === "APPROVED" && r.author).map((r) => r.author.login);
     const approvedBy = (o) =>
       o.startsWith(teamPrefix) ? (members.get(o) && approvers.some((a) => members.get(o).has(a))) : approvers.includes(o.slice(1));
     return {
@@ -114,8 +122,6 @@ export const loadDashboard = async (gql, config = CONFIG) => {
       owners: owners
         .map((o) => ({ owner: o.startsWith(teamPrefix) ? o.slice(teamPrefix.length) : o.slice(1), approved: approvedBy(o) }))
         .sort((a, b) => a.owner.localeCompare(b.owner)),
-      approvers,
-      changesRequested: reviewers("CHANGES_REQUESTED"),
       commits: pr.commits.totalCount,
       updatedAt: new Date(pr.updatedAt),
       ci: ciStatus(pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [], pr.mergeable),

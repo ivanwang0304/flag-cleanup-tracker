@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codeownersMatcher, flagNames, ciStatus, loadDashboard } from "./tracker.mjs";
+import { codeownersMatcher, flagNames, ciStatus, loadDashboard, timeAgo } from "./tracker.mjs";
 
 const CODEOWNERS = `
 # comment line
@@ -42,9 +42,15 @@ test("ciStatus: lists up to three distinct failing checks, counts pending, flags
   assert.equal(ciStatus(checks, "CONFLICTING"), "❌ 5 failing (a, b, c …); ⏳ 2 pending; ⚠️ merge conflict");
 });
 
+test("ciStatus: always reports merge conflicts, including on passing PRs and while GitHub is still computing", () => {
+  const passing = [run("finish", "SUCCESS")];
+  assert.equal(ciStatus(passing, "CONFLICTING"), "✅ passing; ⚠️ merge conflict");
+  assert.equal(ciStatus(passing, "UNKNOWN"), "✅ passing; ❔ merge conflicts not checked yet");
+});
+
 test("ciStatus: warns when the main CI run has not reported", () => {
   assert.equal(ciStatus([run("lint", "SUCCESS")], "MERGEABLE"), "⏳ main CI run not reported yet");
-  assert.equal(ciStatus([], "UNKNOWN"), "⏳ main CI run not reported yet");
+  assert.equal(ciStatus([], "MERGEABLE"), "⏳ main CI run not reported yet");
 });
 
 const page = (nodes, endCursor = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
@@ -84,11 +90,9 @@ test("loadDashboard: builds sorted rows with per-owner approval and paginates fi
   assert.deepEqual(rows[0], {
     number: 1, url: "https://github.com/Roblox/lua-apps/pull/1", flags: ["FFlagF1"], state: "📝 Draft",
     owners: [{ owner: "app-team", approved: false }, { owner: "docs", approved: false }],
-    approvers: [], changesRequested: [], commits: 2, updatedAt: new Date("2026-12-08T19:00:00Z"), ci: "✅ passing",
+    commits: 2, updatedAt: new Date("2026-12-08T19:00:00Z"), ci: "✅ passing",
   });
   assert.deepEqual(rows[1].owners, [{ owner: "solo-user", approved: true }, { owner: "special", approved: true }]);
-  assert.deepEqual(rows[1].approvers, ["alice", "solo-user"]);
-  assert.deepEqual(rows[1].changesRequested, ["carol"]);
   assert.equal(rows[1].state, "✅ Approved");
 });
 
@@ -96,4 +100,14 @@ test("loadDashboard: still returns rows when team membership cannot be read", as
   const { rows, teamsError } = await loadDashboard(fakeGql({ teamsFail: true }).gql);
   assert.match(teamsError, /Resource not accessible/);
   assert.deepEqual(rows[1].owners, [{ owner: "solo-user", approved: true }, { owner: "special", approved: null }]);
+});
+
+test("timeAgo: uses the largest whole unit among days, hours, and minutes", () => {
+  const now = new Date("2026-12-08T12:00:00Z");
+  const ago = (ms) => timeAgo(new Date(now - ms), now);
+  assert.equal(ago(3 * 86400e3 + 5 * 3600e3), "3 days ago");
+  assert.equal(ago(86400e3), "1 day ago");
+  assert.equal(ago(23 * 3600e3 + 59 * 60e3), "23 hours ago");
+  assert.equal(ago(59 * 60e3 + 59e3), "59 minutes ago");
+  assert.equal(ago(30e3), "0 minutes ago");
 });
